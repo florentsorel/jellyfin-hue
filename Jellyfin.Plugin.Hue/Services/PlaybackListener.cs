@@ -21,6 +21,10 @@ public class PlaybackListener : IHostedService, IDisposable
     // Track pause state per session ID to avoid redundant trigger storms during progress reports
     private readonly ConcurrentDictionary<string, bool> _sessionPauseStates = new(StringComparer.OrdinalIgnoreCase);
 
+    // Serialize playback actions in event order so concurrent handlers cannot interleave light updates
+    private readonly object _actionQueueLock = new();
+    private Task _actionQueueTail = Task.CompletedTask;
+
     private bool _disposed;
 
     /// <summary>
@@ -64,17 +68,9 @@ public class PlaybackListener : IHostedService, IDisposable
             _sessionPauseStates[e.Session.Id] = false;
         }
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _orchestrator.HandlePlayAsync(e.Session, e.Item).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Error handling playback start event");
-            }
-        });
+        EnqueueAction(
+            () => _orchestrator.HandlePlayAsync(e.Session, e.Item),
+            "playback start");
     }
 
     private void OnPlaybackProgress(object? sender, PlaybackProgressEventArgs e)
@@ -87,29 +83,17 @@ public class PlaybackListener : IHostedService, IDisposable
         var isPaused = e.IsPaused;
         var hasPrevious = _sessionPauseStates.TryGetValue(e.Session.Id, out var prevPaused);
 
-        // Only trigger when state actually toggled (play <-> pause)
-        if (!hasPrevious || prevPaused != isPaused)
+        // Only trigger when state actually toggled (play <-> pause) for a session that is still tracked,
+        // so late progress reports arriving after PlaybackStopped are ignored
+        if (hasPrevious && prevPaused != isPaused)
         {
             _sessionPauseStates[e.Session.Id] = isPaused;
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    if (isPaused)
-                    {
-                        await _orchestrator.HandlePauseAsync(e.Session, e.Item).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await _orchestrator.HandleResumeAsync(e.Session, e.Item).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogError(ex, "Error handling playback progress pause/resume event");
-                }
-            });
+            EnqueueAction(
+                () => isPaused
+                    ? _orchestrator.HandlePauseAsync(e.Session, e.Item)
+                    : _orchestrator.HandleResumeAsync(e.Session, e.Item),
+                "playback progress pause/resume");
         }
     }
 
@@ -120,17 +104,31 @@ public class PlaybackListener : IHostedService, IDisposable
             _sessionPauseStates.TryRemove(e.Session.Id, out _);
         }
 
-        _ = Task.Run(async () =>
+        EnqueueAction(
+            () => _orchestrator.HandleStopAsync(e.Session, e.Item),
+            "playback stopped");
+    }
+
+    private void EnqueueAction(Func<Task> action, string eventName)
+    {
+        lock (_actionQueueLock)
         {
-            try
-            {
-                await _orchestrator.HandleStopAsync(e.Session, e.Item).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Error handling playback stopped event");
-            }
-        });
+            _actionQueueTail = _actionQueueTail.ContinueWith(
+                async _ =>
+                {
+                    try
+                    {
+                        await action().ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogError(ex, "Error handling {EventName} event", eventName);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default).Unwrap();
+        }
     }
 
     /// <inheritdoc />
