@@ -1782,7 +1782,7 @@
                             card.setAttribute("data-scene-id", sid);
                             card.title = gName ? (gName + " — " + sName) : sName;
                             card.innerHTML =
-                                '<div class="hue-scene-orb" style="background: ' + bgStyle + ';"></div>' +
+                                '<div class="hue-scene-orb" style="background: ' + escapeHtml(bgStyle) + ';"></div>' +
                                 '<div class="hue-scene-title">' + escapeHtml(sName) + '</div>' +
                                 (gName ? '<div class="hue-scene-room">' + escapeHtml(gName) + '</div>' : '');
 
@@ -1908,9 +1908,9 @@
                                 '<span>' + escapeHtml(timeBadge) + '</span>' +
                             '</div>' +
                             '<div class="hue-actions">' +
-                                '<button is="emby-button" type="button" class="raised" data-action="edit" data-id="' + p.Id + '">' + t("btnEdit") + '</button>' +
-                                '<button is="emby-button" type="button" class="raised" data-action="test" data-id="' + p.Id + '">' + t("btnTest") + '</button>' +
-                                '<button is="emby-button" type="button" class="raised hue-btn-delete" data-action="delete" data-id="' + p.Id + '">' + t("btnDelete") + '</button>' +
+                                '<button is="emby-button" type="button" class="raised" data-action="edit" data-id="' + escapeHtml(p.Id) + '">' + t("btnEdit") + '</button>' +
+                                '<button is="emby-button" type="button" class="raised" data-action="test" data-id="' + escapeHtml(p.Id) + '">' + t("btnTest") + '</button>' +
+                                '<button is="emby-button" type="button" class="raised hue-btn-delete" data-action="delete" data-id="' + escapeHtml(p.Id) + '">' + t("btnDelete") + '</button>' +
                             '</div>';
 
                         container.appendChild(card);
@@ -2177,7 +2177,7 @@
                             }
 
                             var iconHtml = avatarUrl
-                                ? '<img src="' + avatarUrl + '" alt="' + escapeHtml(u.Name) + '" style="width:100%; height:100%; object-fit:cover; border-radius:6px;" onerror="this.style.display=\'none\'; if(this.nextElementSibling) this.nextElementSibling.style.display=\'inline-flex\';" /><span style="display:none; width:100%; height:100%; align-items:center; justify-content:center;">' + getHueSvgIcon("user") + '</span>'
+                                ? '<img src="' + escapeHtml(avatarUrl) + '" alt="' + escapeHtml(u.Name) + '" style="width:100%; height:100%; object-fit:cover; border-radius:6px;" onerror="this.style.display=\'none\'; if(this.nextElementSibling) this.nextElementSibling.style.display=\'inline-flex\';" /><span style="display:none; width:100%; height:100%; align-items:center; justify-content:center;">' + getHueSvgIcon("user") + '</span>'
                                 : getHueSvgIcon("user");
 
                             card.innerHTML =
@@ -2437,9 +2437,15 @@
                 }
 
                 function escapeHtml(text) {
-                    var div = document.createElement("div");
-                    div.textContent = text;
-                    return div.innerHTML;
+                    if (text === null || text === undefined) {
+                        return "";
+                    }
+                    return String(text)
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;")
+                        .replace(/'/g, "&#39;");
                 }
 
                 // Page setup
