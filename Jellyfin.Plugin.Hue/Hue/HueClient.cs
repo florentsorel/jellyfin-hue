@@ -608,13 +608,11 @@ public class HueClient
         if (sceneIds.Count > 0)
         {
             var scenes = await GetScenesAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var action in scenes.Where(s => sceneIds.Contains(s.Id)).SelectMany(s => s.Actions))
-            {
-                if (action.Target != null)
-                {
-                    resourceIds.Add(action.Target.Rid);
-                }
-            }
+            resourceIds.UnionWith(scenes
+                .Where(s => sceneIds.Contains(s.Id))
+                .SelectMany(s => s.Actions)
+                .Select(a => a.Target?.Rid)
+                .OfType<string>());
         }
 
         // 2. Profile targets, only used by the actions without a scene
@@ -638,14 +636,13 @@ public class HueClient
         {
             var rooms = await GetRoomsAsync(cancellationToken).ConfigureAwait(false);
             var zones = await GetZonesAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var group in rooms.Concat(zones))
-            {
-                // Profiles store the grouped_light service ID; children are devices for rooms and lights for zones
-                if (groupIds.Contains(group.Id) || group.Services.Any(s => groupIds.Contains(s.Rid)))
-                {
-                    resourceIds.UnionWith(group.Children.Select(c => c.Rid));
-                }
-            }
+
+            // Profiles store the grouped_light service ID; children are devices for rooms and lights for zones
+            resourceIds.UnionWith(rooms
+                .Concat(zones)
+                .Where(g => groupIds.Contains(g.Id) || g.Services.Any(s => groupIds.Contains(s.Rid)))
+                .SelectMany(g => g.Children)
+                .Select(c => c.Rid));
         }
 
         return resourceIds;
@@ -666,10 +663,12 @@ public class HueClient
 
         lock (_savedLightStatesLock)
         {
-            foreach (var entry in _savedLightStates.ToList())
+            foreach (var entry in _savedLightStates.Where(e => e.Value.Claims.Contains((sessionId, profile.Id))).ToList())
             {
+                entry.Value.Claims.Remove((sessionId, profile.Id));
+
                 // Lights still claimed by another session or profile are restored when that one stops
-                if (entry.Value.Claims.Remove((sessionId, profile.Id)) && entry.Value.Claims.Count == 0)
+                if (entry.Value.Claims.Count == 0)
                 {
                     statesToRestore[entry.Key] = entry.Value.Payload;
                     _savedLightStates.Remove(entry.Key);
