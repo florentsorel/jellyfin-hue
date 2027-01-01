@@ -104,4 +104,159 @@ public class PlaybackListenerTests
 
         await listener.StopAsync(CancellationToken.None);
     }
+
+    [Fact]
+    public async Task PlaybackProgress_AfterStopped_DoesNotTriggerResume()
+    {
+        var config = new PluginConfiguration
+        {
+            BridgeIp = "192.168.1.100",
+            BridgeUsername = "valid-user",
+            TimeZoneId = "UTC",
+            Profiles = new[]
+            {
+                new HueProfile
+                {
+                    Id = "p1",
+                    Name = "Test",
+                    Enabled = true,
+                    TriggerOnMovies = true,
+                    PlayBrightness = 0,
+                    PauseBrightness = 20,
+                    ResumeBrightness = 0,
+                    RestoreStateOnStop = false,
+                    TargetLightIds = new[] { "light-1" },
+                },
+            },
+        };
+        PluginTestHelper.CreateMockPlugin(config);
+
+        var handler = new MockHttpMessageHandler();
+        var hueClient = new HueClient(new System.Net.Http.HttpClient(handler), NullLogger<HueClient>.Instance);
+        var orchestrator = new HueOrchestrator(hueClient, NullLogger<HueOrchestrator>.Instance);
+
+        using var listener = new PlaybackListener(_sessionManagerMock.Object, orchestrator, NullLogger<PlaybackListener>.Instance);
+        await listener.StartAsync(CancellationToken.None);
+
+        var session = new SessionInfo(null!, null!)
+        {
+            Id = "session-1",
+            UserId = Guid.NewGuid(),
+        };
+        var movie = new Movie { Name = "Test Movie" };
+
+        _sessionManagerMock.Raise(m => m.PlaybackStart += null, new PlaybackProgressEventArgs
+        {
+            Session = session,
+            Item = movie,
+        });
+        _sessionManagerMock.Raise(m => m.PlaybackStopped += null, new PlaybackStopEventArgs
+        {
+            Session = session,
+            Item = movie,
+        });
+
+        await Task.Delay(100);
+        var countAfterStop = handler.Requests.Count;
+
+        // Trailing progress report arriving after the session was stopped
+        _sessionManagerMock.Raise(m => m.PlaybackProgress += null, new PlaybackProgressEventArgs
+        {
+            Session = session,
+            Item = movie,
+            IsPaused = false,
+        });
+
+        await Task.Delay(100);
+        Assert.Equal(countAfterStop, handler.Requests.Count);
+
+        await listener.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task PlaybackEvents_AreAppliedInOrder()
+    {
+        var config = new PluginConfiguration
+        {
+            BridgeIp = "192.168.1.100",
+            BridgeUsername = "valid-user",
+            TimeZoneId = "UTC",
+            Profiles = new[]
+            {
+                new HueProfile
+                {
+                    Id = "p1",
+                    Name = "Test",
+                    Enabled = true,
+                    TriggerOnMovies = true,
+                    PlayBrightness = 0,
+                    PauseBrightness = 20,
+                    ResumeBrightness = 0,
+                    RestoreStateOnStop = true,
+                    TargetLightIds = new[] { "light-1" },
+                },
+            },
+        };
+        PluginTestHelper.CreateMockPlugin(config);
+
+        var putBodies = new System.Collections.Generic.List<string>();
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            if (req.Method == System.Net.Http.HttpMethod.Get)
+            {
+                // Slow state capture so a concurrent Pause would overtake Play
+                Thread.Sleep(200);
+            }
+            else if (req.Content != null)
+            {
+                var body = req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                lock (putBodies)
+                {
+                    putBodies.Add(body);
+                }
+            }
+
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.StringContent("{\"data\":[]}"),
+            };
+        });
+        var hueClient = new HueClient(new System.Net.Http.HttpClient(handler), NullLogger<HueClient>.Instance);
+        var orchestrator = new HueOrchestrator(hueClient, NullLogger<HueOrchestrator>.Instance);
+
+        using var listener = new PlaybackListener(_sessionManagerMock.Object, orchestrator, NullLogger<PlaybackListener>.Instance);
+        await listener.StartAsync(CancellationToken.None);
+
+        var session = new SessionInfo(null!, null!)
+        {
+            Id = "session-1",
+            UserId = Guid.NewGuid(),
+        };
+        var movie = new Movie { Name = "Test Movie" };
+
+        _sessionManagerMock.Raise(m => m.PlaybackStart += null, new PlaybackProgressEventArgs
+        {
+            Session = session,
+            Item = movie,
+        });
+        _sessionManagerMock.Raise(m => m.PlaybackProgress += null, new PlaybackProgressEventArgs
+        {
+            Session = session,
+            Item = movie,
+            IsPaused = true,
+        });
+
+        await Task.Delay(500);
+
+        lock (putBodies)
+        {
+            Assert.Equal(2, putBodies.Count);
+
+            // Play (lights off, no dimming) must be applied before Pause (dimmed)
+            Assert.DoesNotContain("dimming", putBodies[0], StringComparison.Ordinal);
+            Assert.Contains("dimming", putBodies[1], StringComparison.Ordinal);
+        }
+
+        await listener.StopAsync(CancellationToken.None);
+    }
 }
