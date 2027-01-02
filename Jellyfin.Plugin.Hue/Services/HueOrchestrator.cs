@@ -80,6 +80,9 @@ public class HueOrchestrator
     public async Task HandleStopAsync(SessionInfo? session, BaseItem? item, CancellationToken cancellationToken = default)
     {
         await EvaluateAndApplyAsync(session, item, "Stop", cancellationToken).ConfigureAwait(false);
+
+        // Profiles that no longer match on stop (e.g. time window elapsed) must not keep claiming their lights
+        _hueClient.ReleaseSession(session?.Id);
     }
 
     /// <summary>
@@ -289,7 +292,7 @@ public class HueOrchestrator
 
             foreach (var profile in matchingProfiles)
             {
-                await _hueClient.ApplyActionAsync(profile, actionType, cancellationToken).ConfigureAwait(false);
+                await _hueClient.ApplyActionAsync(profile, actionType, session?.Id, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

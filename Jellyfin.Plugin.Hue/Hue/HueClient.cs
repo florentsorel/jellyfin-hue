@@ -1,7 +1,7 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text;
@@ -29,8 +29,9 @@ public class HueClient
     private readonly HttpClient _httpClient;
     private readonly ILogger<HueClient> _logger;
 
-    // Stores saved state per light ID to restore on playback stop
-    private readonly ConcurrentDictionary<string, HueLightUpdatePayload> _savedLightStates = new(StringComparer.OrdinalIgnoreCase);
+    // Stores saved state per light ID to restore once the last session/profile claiming the light stops
+    private readonly object _savedLightStatesLock = new();
+    private readonly Dictionary<string, SavedLightState> _savedLightStates = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="HueClient"/> class.
@@ -210,10 +211,13 @@ public class HueClient
     /// </summary>
     /// <param name="profile">The active profile.</param>
     /// <param name="actionType">The action type (Play, Pause, Resume, Stop).</param>
+    /// <param name="sessionId">The ID of the playback session triggering the action.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task representing the operation.</returns>
-    public async Task ApplyActionAsync(HueProfile profile, string actionType, CancellationToken cancellationToken = default)
+    public async Task ApplyActionAsync(HueProfile profile, string actionType, string? sessionId = null, CancellationToken cancellationToken = default)
     {
+        sessionId ??= string.Empty;
+
         var config = Plugin.Instance?.Configuration;
         if (config == null || string.IsNullOrWhiteSpace(config.BridgeIp) || string.IsNullOrWhiteSpace(config.BridgeUsername))
         {
@@ -227,7 +231,7 @@ public class HueClient
             {
                 if (profile.RestoreStateOnStop)
                 {
-                    await CaptureCurrentStateAsync(profile, cancellationToken).ConfigureAwait(false);
+                    await CaptureCurrentStateAsync(profile, sessionId, cancellationToken).ConfigureAwait(false);
                 }
 
                 await ExecutePlayActionAsync(profile, cancellationToken).ConfigureAwait(false);
@@ -242,9 +246,9 @@ public class HueClient
             }
             else if (string.Equals(actionType, "Stop", StringComparison.OrdinalIgnoreCase))
             {
-                if (profile.RestoreStateOnStop && !_savedLightStates.IsEmpty)
+                if (profile.RestoreStateOnStop && HasCapturedStates(profile, sessionId))
                 {
-                    await RestoreCapturedStatesAsync(profile, cancellationToken).ConfigureAwait(false);
+                    await RestoreCapturedStatesAsync(profile, sessionId, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -255,6 +259,28 @@ public class HueClient
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Failed to apply action {ActionType} for profile {ProfileName}", actionType, profile.Name);
+        }
+    }
+
+    /// <summary>
+    /// Drops the light states still claimed by a session without restoring them, so an ended session
+    /// (e.g. stopped outside of the profile time window) cannot leave outdated states behind.
+    /// </summary>
+    /// <param name="sessionId">The ID of the ended playback session.</param>
+    public void ReleaseSession(string? sessionId)
+    {
+        sessionId ??= string.Empty;
+
+        lock (_savedLightStatesLock)
+        {
+            foreach (var entry in _savedLightStates.ToList())
+            {
+                entry.Value.Claims.RemoveWhere(c => string.Equals(c.SessionId, sessionId, StringComparison.Ordinal));
+                if (entry.Value.Claims.Count == 0)
+                {
+                    _savedLightStates.Remove(entry.Key);
+                }
+            }
         }
     }
 
@@ -302,10 +328,12 @@ public class HueClient
             return false;
         }
 
+        var testSessionId = $"test-{Guid.NewGuid():N}";
+
         try
         {
             // 1. Capture current state
-            await CaptureCurrentStateAsync(profile, cancellationToken).ConfigureAwait(false);
+            await CaptureCurrentStateAsync(profile, testSessionId, cancellationToken).ConfigureAwait(false);
 
             // 2. Step 1: Lecture (Play)
             await ExecutePlayActionAsync(profile, cancellationToken).ConfigureAwait(false);
@@ -327,7 +355,7 @@ public class HueClient
             if (profile.RestoreStateOnStop)
             {
                 // Rétablissement direct de l'état initial des lampes
-                await RestoreCapturedStatesAsync(profile, cancellationToken).ConfigureAwait(false);
+                await RestoreCapturedStatesAsync(profile, testSessionId, cancellationToken).ConfigureAwait(false);
                 var stopWaitMs = Math.Max(profile.StopTransitionDurationMs, 1000);
                 await Task.Delay(stopWaitMs, cancellationToken).ConfigureAwait(false);
             }
@@ -339,7 +367,7 @@ public class HueClient
                 await Task.Delay(stopWaitMs, cancellationToken).ConfigureAwait(false);
 
                 // Puis rétablir l'état initial pré-test
-                await RestoreCapturedStatesAsync(profile, cancellationToken, 1000).ConfigureAwait(false);
+                await RestoreCapturedStatesAsync(profile, testSessionId, cancellationToken, 1000).ConfigureAwait(false);
                 await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
             }
 
@@ -349,6 +377,10 @@ public class HueClient
         {
             _logger.LogError(ex, "Failed to test profile {ProfileName}", profile.Name);
             return false;
+        }
+        finally
+        {
+            ReleaseSession(testSessionId);
         }
     }
 
@@ -506,28 +538,44 @@ public class HueClient
         };
     }
 
-    private async Task CaptureCurrentStateAsync(HueProfile profile, CancellationToken cancellationToken)
+    private async Task CaptureCurrentStateAsync(HueProfile profile, string sessionId, CancellationToken cancellationToken)
     {
         try
         {
+            var targetIds = await GetTargetResourceIdsAsync(profile, cancellationToken).ConfigureAwait(false);
             var lights = await GetLightsAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var light in lights)
-            {
-                if (light.On == null)
-                {
-                    continue;
-                }
 
-                _savedLightStates[light.Id] = new HueLightUpdatePayload
+            lock (_savedLightStatesLock)
+            {
+                foreach (var light in lights)
                 {
-                    On = new HueOnState { On = light.On.On },
-                    Dimming = light.Dimming != null ? new HueDimmingState { Brightness = light.Dimming.Brightness } : null,
-                    Color = light.Color != null ? new HueColorState { Xy = light.Color.Xy } : null,
-                    ColorTemperature = light.ColorTemperature != null && light.ColorTemperature.Mirek.HasValue
-                        ? new HueColorTemperatureState { Mirek = light.ColorTemperature.Mirek.Value }
-                        : null,
-                    Dynamics = new HueDynamics { Duration = profile.StopTransitionDurationMs },
-                };
+                    var isTargeted = targetIds.Contains(light.Id) || (light.Owner != null && targetIds.Contains(light.Owner.Rid));
+                    if (light.On == null || !isTargeted)
+                    {
+                        continue;
+                    }
+
+                    // A light already claimed was changed by another playback: keep its original state
+                    if (!_savedLightStates.TryGetValue(light.Id, out var savedState))
+                    {
+                        savedState = new SavedLightState
+                        {
+                            Payload = new HueLightUpdatePayload
+                            {
+                                On = new HueOnState { On = light.On.On },
+                                Dimming = light.Dimming != null ? new HueDimmingState { Brightness = light.Dimming.Brightness } : null,
+                                Color = light.Color != null ? new HueColorState { Xy = light.Color.Xy } : null,
+                                ColorTemperature = light.ColorTemperature != null && light.ColorTemperature.Mirek.HasValue
+                                    ? new HueColorTemperatureState { Mirek = light.ColorTemperature.Mirek.Value }
+                                    : null,
+                                Dynamics = new HueDynamics { Duration = profile.StopTransitionDurationMs },
+                            },
+                        };
+                        _savedLightStates[light.Id] = savedState;
+                    }
+
+                    savedState.Claims.Add((sessionId, profile.Id));
+                }
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -536,18 +584,105 @@ public class HueClient
         }
     }
 
-    private async Task RestoreCapturedStatesAsync(HueProfile profile, CancellationToken cancellationToken, int? overrideDurationMs = null)
+    // Resolves the IDs of the lights, or of the devices owning them, that the profile actions can change
+    private async Task<HashSet<string>> GetTargetResourceIdsAsync(HueProfile profile, CancellationToken cancellationToken)
+    {
+        var resourceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var actionSceneIds = new List<string> { profile.PlaySceneId, profile.PauseSceneId };
+        if (!profile.ResumeSameAsPlay)
+        {
+            actionSceneIds.Add(profile.ResumeSceneId);
+        }
+
+        if (!profile.RestoreStateOnStop)
+        {
+            actionSceneIds.Add(profile.StopSceneId);
+        }
+
+        // 1. Lights changed by the scenes
+        var sceneIds = actionSceneIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (sceneIds.Count > 0)
+        {
+            var scenes = await GetScenesAsync(cancellationToken).ConfigureAwait(false);
+            resourceIds.UnionWith(scenes
+                .Where(s => sceneIds.Contains(s.Id))
+                .SelectMany(s => s.Actions)
+                .Select(a => a.Target?.Rid)
+                .OfType<string>());
+        }
+
+        // 2. Profile targets, only used by the actions without a scene
+        if (!actionSceneIds.Exists(id => string.IsNullOrWhiteSpace(id)))
+        {
+            return resourceIds;
+        }
+
+        if (profile.TargetLightIds != null)
+        {
+            resourceIds.UnionWith(profile.TargetLightIds.Where(id => !string.IsNullOrWhiteSpace(id)));
+        }
+
+        var groupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (profile.TargetGroupIds != null)
+        {
+            groupIds.UnionWith(profile.TargetGroupIds.Where(id => !string.IsNullOrWhiteSpace(id)));
+        }
+
+        if (groupIds.Count > 0)
+        {
+            var rooms = await GetRoomsAsync(cancellationToken).ConfigureAwait(false);
+            var zones = await GetZonesAsync(cancellationToken).ConfigureAwait(false);
+
+            // Profiles store the grouped_light service ID; children are devices for rooms and lights for zones
+            resourceIds.UnionWith(rooms
+                .Concat(zones)
+                .Where(g => groupIds.Contains(g.Id) || g.Services.Any(s => groupIds.Contains(s.Rid)))
+                .SelectMany(g => g.Children)
+                .Select(c => c.Rid));
+        }
+
+        return resourceIds;
+    }
+
+    private bool HasCapturedStates(HueProfile profile, string sessionId)
+    {
+        lock (_savedLightStatesLock)
+        {
+            return _savedLightStates.Values.Any(s => s.Claims.Contains((sessionId, profile.Id)));
+        }
+    }
+
+    private async Task RestoreCapturedStatesAsync(HueProfile profile, string sessionId, CancellationToken cancellationToken, int? overrideDurationMs = null)
     {
         var duration = overrideDurationMs ?? profile.StopTransitionDurationMs;
-        foreach (var entry in _savedLightStates)
+        var statesToRestore = new Dictionary<string, HueLightUpdatePayload>(StringComparer.OrdinalIgnoreCase);
+
+        lock (_savedLightStatesLock)
+        {
+            foreach (var entry in _savedLightStates.Where(e => e.Value.Claims.Contains((sessionId, profile.Id))).ToList())
+            {
+                entry.Value.Claims.Remove((sessionId, profile.Id));
+
+                // Lights still claimed by another session or profile are restored when that one stops
+                if (entry.Value.Claims.Count == 0)
+                {
+                    statesToRestore[entry.Key] = entry.Value.Payload;
+                    _savedLightStates.Remove(entry.Key);
+                }
+            }
+        }
+
+        foreach (var entry in statesToRestore)
         {
             var lightId = entry.Key;
             var payload = entry.Value;
             payload.Dynamics = new HueDynamics { Duration = duration };
             await PutResourceAsync($"light/{lightId}", payload, cancellationToken).ConfigureAwait(false);
         }
-
-        _savedLightStates.Clear();
     }
 
     private async Task DispatchPayloadAsync(HueProfile profile, HueLightUpdatePayload payload, CancellationToken cancellationToken)
@@ -666,5 +801,12 @@ public class HueClient
 
         return input.Replace("\r", string.Empty, StringComparison.Ordinal)
                     .Replace("\n", string.Empty, StringComparison.Ordinal);
+    }
+
+    private sealed class SavedLightState
+    {
+        public required HueLightUpdatePayload Payload { get; init; }
+
+        public HashSet<(string SessionId, string ProfileId)> Claims { get; } = new();
     }
 }

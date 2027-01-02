@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -170,6 +172,145 @@ public class HueClientTests
         Assert.Contains("\"action\":\"active\"", capturedBody);
         Assert.Contains("\"duration\":3500", capturedBody);
         Assert.Contains("\"brightness\":35", capturedBody);
+    }
+
+    [Fact]
+    public async Task ApplyActionAsync_Stop_RestoresOnlyLightsOfTargetedGroups()
+    {
+        var puts = new List<(string Path, string Body)>();
+        var client = CreateBridgeClient(() => 70, puts);
+        var roomProfile = new HueProfile { TargetGroupIds = new[] { "grouped-room" } };
+        var zoneProfile = new HueProfile { TargetGroupIds = new[] { "grouped-zone" } };
+
+        await client.ApplyActionAsync(roomProfile, "Play", "session-1");
+        puts.Clear();
+        await client.ApplyActionAsync(roomProfile, "Stop", "session-1");
+
+        // Room children are devices
+        var roomPut = Assert.Single(puts);
+        Assert.EndsWith("/light/light-1", roomPut.Path);
+        Assert.Contains("\"brightness\":70", roomPut.Body);
+
+        await client.ApplyActionAsync(zoneProfile, "Play", "session-1");
+        puts.Clear();
+        await client.ApplyActionAsync(zoneProfile, "Stop", "session-1");
+
+        // Zone children are lights
+        var zonePut = Assert.Single(puts);
+        Assert.EndsWith("/light/light-2", zonePut.Path);
+    }
+
+    [Fact]
+    public async Task ApplyActionAsync_Stop_RestoresOnlyLightsOfPlayedScenes()
+    {
+        var puts = new List<(string Path, string Body)>();
+        var client = CreateBridgeClient(() => 70, puts);
+        var profile = new HueProfile
+        {
+            TargetLightIds = new[] { "light-1" },
+            PlaySceneId = "scene-1",
+            PauseSceneId = "scene-1",
+        };
+
+        await client.ApplyActionAsync(profile, "Play", "session-1");
+        puts.Clear();
+        await client.ApplyActionAsync(profile, "Stop", "session-1");
+
+        var put = Assert.Single(puts);
+        Assert.EndsWith("/light/light-3", put.Path);
+    }
+
+    [Fact]
+    public async Task ApplyActionAsync_Stop_RestoresSharedLightWhenLastSessionStops()
+    {
+        var brightness = 70;
+        var puts = new List<(string Path, string Body)>();
+        var client = CreateBridgeClient(() => brightness, puts);
+        var firstProfile = new HueProfile { TargetLightIds = new[] { "light-1" } };
+        var secondProfile = new HueProfile { TargetLightIds = new[] { "light-1", "light-2" } };
+
+        await client.ApplyActionAsync(firstProfile, "Play", "session-1");
+        brightness = 10;
+        await client.ApplyActionAsync(firstProfile, "Play", "session-2");
+        await client.ApplyActionAsync(secondProfile, "Play", "session-2");
+        puts.Clear();
+
+        // light-1 is still used by session-2
+        await client.ApplyActionAsync(firstProfile, "Stop", "session-1");
+        await client.ApplyActionAsync(firstProfile, "Stop", "session-2");
+        Assert.Empty(puts);
+
+        await client.ApplyActionAsync(secondProfile, "Stop", "session-2");
+
+        // light-1 gets the state it had before the first playback, not the dimmed one
+        Assert.Equal(2, puts.Count);
+        Assert.Contains("\"brightness\":70", Assert.Single(puts, p => p.Path.EndsWith("/light/light-1", StringComparison.Ordinal)).Body);
+        Assert.Contains("\"brightness\":10", Assert.Single(puts, p => p.Path.EndsWith("/light/light-2", StringComparison.Ordinal)).Body);
+    }
+
+    [Fact]
+    public async Task ReleaseSession_DropsStatesSoNextPlayCapturesAgain()
+    {
+        var brightness = 70;
+        var puts = new List<(string Path, string Body)>();
+        var client = CreateBridgeClient(() => brightness, puts);
+        var profile = new HueProfile { TargetLightIds = new[] { "light-1" } };
+
+        await client.ApplyActionAsync(profile, "Play", "session-1");
+        puts.Clear();
+        client.ReleaseSession("session-1");
+        Assert.Empty(puts);
+
+        brightness = 40;
+        await client.ApplyActionAsync(profile, "Play", "session-1");
+        puts.Clear();
+        await client.ApplyActionAsync(profile, "Stop", "session-1");
+
+        Assert.Contains("\"brightness\":40", Assert.Single(puts).Body);
+    }
+
+    private static HueClient CreateBridgeClient(Func<int> getBrightness, List<(string Path, string Body)> puts)
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            var json = "{\"data\":[]}";
+            if (req.Method == HttpMethod.Put)
+            {
+                puts.Add((path, req.Content!.ReadAsStringAsync().GetAwaiter().GetResult()));
+            }
+            else if (path.EndsWith("/room", StringComparison.Ordinal))
+            {
+                json = "{\"data\":[{\"id\":\"room-1\",\"services\":[{\"rid\":\"grouped-room\",\"rtype\":\"grouped_light\"}],\"children\":[{\"rid\":\"device-1\",\"rtype\":\"device\"}]}]}";
+            }
+            else if (path.EndsWith("/zone", StringComparison.Ordinal))
+            {
+                json = "{\"data\":[{\"id\":\"zone-1\",\"services\":[{\"rid\":\"grouped-zone\",\"rtype\":\"grouped_light\"}],\"children\":[{\"rid\":\"light-2\",\"rtype\":\"light\"}]}]}";
+            }
+            else if (path.EndsWith("/scene", StringComparison.Ordinal))
+            {
+                json = "{\"data\":[{\"id\":\"scene-1\",\"actions\":[{\"target\":{\"rid\":\"light-3\",\"rtype\":\"light\"},\"action\":{\"on\":{\"on\":true}}}]}]}";
+            }
+            else if (path.EndsWith("/light", StringComparison.Ordinal))
+            {
+                var lights = Enumerable.Range(1, 3).Select(i =>
+                    $"{{\"id\":\"light-{i}\",\"owner\":{{\"rid\":\"device-{i}\",\"rtype\":\"device\"}},\"on\":{{\"on\":true}},\"dimming\":{{\"brightness\":{getBrightness()}}}}}");
+                json = "{\"data\":[" + string.Join(",", lights) + "]}";
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json),
+            };
+        });
+
+        PluginTestHelper.CreateMockPlugin(new PluginConfiguration
+        {
+            BridgeIp = "192.168.1.100",
+            BridgeUsername = "valid-user",
+        });
+
+        return new HueClient(new HttpClient(handler), NullLogger<HueClient>.Instance);
     }
 }
 

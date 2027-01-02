@@ -8,6 +8,12 @@ namespace Jellyfin.Plugin.Hue.Hue.Models;
 public class HueSceneActionEntry
 {
     /// <summary>
+    /// Gets or sets the identifier of the light the action applies to.
+    /// </summary>
+    [JsonPropertyName("target")]
+    public HueResourceIdentifier? Target { get; set; }
+
+    /// <summary>
     /// Gets or sets the action applied to the target light.
     /// </summary>
     [JsonPropertyName("action")]
